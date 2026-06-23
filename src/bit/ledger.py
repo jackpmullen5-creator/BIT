@@ -73,6 +73,10 @@ class ReconciliationError(LedgerError):
     """The invariant broke. The ledger has been frozen."""
 
 
+class HoldError(LedgerError):
+    """A hold was used in an impossible way (unknown ref, wrong state)."""
+
+
 # --------------------------------------------------------------------------- #
 # Value objects
 # --------------------------------------------------------------------------- #
@@ -83,6 +87,17 @@ class Transfer:
     amount: int
     src: str
     dst: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class Hold:
+    id: int
+    ref: str
+    account_id: str
+    amount: int
+    state: str
+    settled_transfer_id: Optional[int]
     created_at: str
 
 
@@ -119,6 +134,22 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_entries_account ON entries(account_id);
+
+-- Subledger holds: a reservation against a client's funds while a defunding
+-- crossing is in flight, so the same money cannot also be spent internally.
+-- A hold moves no money (it is not an entry); it only reduces *available*
+-- balance until it is released (cancelled) or settled (turned into a transfer).
+CREATE TABLE IF NOT EXISTS holds (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ref                 TEXT NOT NULL UNIQUE,
+    account_id          TEXT NOT NULL REFERENCES accounts(id),
+    amount              INTEGER NOT NULL CHECK (amount > 0),
+    state               TEXT NOT NULL CHECK (state IN ('open', 'released', 'settled')),
+    settled_transfer_id INTEGER REFERENCES transfers(id),
+    created_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_holds_account ON holds(account_id, state);
 
 -- Single-row freeze flag. This is operational metadata, not part of the log.
 CREATE TABLE IF NOT EXISTS ledger_state (
@@ -232,37 +263,48 @@ class Ledger:
             src_kind = self._account_kind(src)
             self._account_kind(dst)  # validate dst exists
 
-            # A client cannot spend money it does not hold. The omnibus contra
-            # account is exempt — it is allowed to run negative.
-            if src_kind == KIND_CLIENT and self._balance(src) < amount:
+            # A client cannot spend money it does not hold, and cannot spend
+            # money already reserved by an open hold (available, not raw,
+            # balance). The omnibus contra account is exempt — it is allowed to
+            # run negative as the counterweight to funded client cash.
+            if src_kind == KIND_CLIENT and self._available(src) < amount:
                 raise InsufficientFunds(
-                    f"{src!r} balance {self._balance(src)} < transfer {amount}"
+                    f"{src!r} available {self._available(src)} < transfer {amount}"
                 )
 
-            now = _now()
-            with self._conn:
-                cur = self._conn.execute(
-                    "INSERT INTO transfers (idempotency_key, amount, src, dst, "
-                    "created_at) VALUES (?, ?, ?, ?, ?)",
-                    (idempotency_key, amount, src, dst, now),
-                )
-                transfer_id = cur.lastrowid
-                self._conn.executemany(
-                    "INSERT INTO entries (transfer_id, account_id, amount, "
-                    "created_at) VALUES (?, ?, ?, ?)",
-                    [
-                        (transfer_id, src, -amount, now),
-                        (transfer_id, dst, +amount, now),
-                    ],
-                )
-            return Transfer(
-                id=transfer_id,
-                idempotency_key=idempotency_key,
-                amount=amount,
-                src=src,
-                dst=dst,
-                created_at=now,
+            return self._insert_transfer(idempotency_key, amount, src, dst)
+
+    def _insert_transfer(
+        self, idempotency_key: str, amount: int, src: str, dst: str
+    ) -> Transfer:
+        """Write one transfer row + its two balancing entries. Assumes the
+        caller holds the lock and has already validated funds/freeze. This is
+        the single point where the log grows, shared by transfer() and
+        settle_hold()."""
+        now = _now()
+        with self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO transfers (idempotency_key, amount, src, dst, "
+                "created_at) VALUES (?, ?, ?, ?, ?)",
+                (idempotency_key, amount, src, dst, now),
             )
+            transfer_id = cur.lastrowid
+            self._conn.executemany(
+                "INSERT INTO entries (transfer_id, account_id, amount, "
+                "created_at) VALUES (?, ?, ?, ?)",
+                [
+                    (transfer_id, src, -amount, now),
+                    (transfer_id, dst, +amount, now),
+                ],
+            )
+        return Transfer(
+            id=transfer_id,
+            idempotency_key=idempotency_key,
+            amount=amount,
+            src=src,
+            dst=dst,
+            created_at=now,
+        )
 
     # ----------------------------------------------------------------- #
     # Derived balances (never stored)
@@ -304,6 +346,158 @@ class Ledger:
         the core's omnibus cash."""
         with self._lock:
             return self._client_total()
+
+    def _open_holds_total(self, account_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS h FROM holds "
+            "WHERE account_id = ? AND state = 'open'",
+            (account_id,),
+        ).fetchone()
+        return int(row["h"])
+
+    def _available(self, account_id: str) -> int:
+        return self._balance(account_id) - self._open_holds_total(account_id)
+
+    def available(self, account_id: str) -> int:
+        """Spendable balance: derived balance minus funds reserved by open
+        holds. This is what overdraft checks use, so held money cannot be
+        double-spent through an internal transfer."""
+        with self._lock:
+            self._account_kind(account_id)
+            return self._available(account_id)
+
+    # ----------------------------------------------------------------- #
+    # Holds (reservations; move no money on their own)
+    # ----------------------------------------------------------------- #
+    def place_hold(self, account_id: str, amount: int, ref: str) -> Hold:
+        """Reserve ``amount`` of a client's available funds. Reduces available
+        balance but writes no entry. Idempotent on ``ref``."""
+        if not isinstance(amount, int) or isinstance(amount, bool):
+            raise ValidationError("amount must be an integer in minor units")
+        if amount <= 0:
+            raise ValidationError("amount must be positive")
+        with self._lock:
+            self._check_not_frozen()
+            prior = self._hold_by_ref(ref)
+            if prior is not None:
+                if prior.account_id != account_id or prior.amount != amount:
+                    raise ValidationError(
+                        "hold ref reused with different details"
+                    )
+                return prior
+            if self._account_kind(account_id) != KIND_CLIENT:
+                raise HoldError("holds may only be placed on client accounts")
+            if self._available(account_id) < amount:
+                raise InsufficientFunds(
+                    f"{account_id!r} available {self._available(account_id)} "
+                    f"< hold {amount}"
+                )
+            now = _now()
+            with self._conn:
+                cur = self._conn.execute(
+                    "INSERT INTO holds (ref, account_id, amount, state, "
+                    "created_at) VALUES (?, ?, ?, 'open', ?)",
+                    (ref, account_id, amount, now),
+                )
+            return Hold(
+                id=cur.lastrowid,
+                ref=ref,
+                account_id=account_id,
+                amount=amount,
+                state="open",
+                settled_transfer_id=None,
+                created_at=now,
+            )
+
+    def release_hold(self, ref: str) -> None:
+        """Cancel an open hold (no money moves). Idempotent: releasing an
+        already-released hold is a no-op. Settled holds cannot be released."""
+        with self._lock:
+            self._check_not_frozen()
+            hold = self._hold_by_ref(ref)
+            if hold is None:
+                raise HoldError(f"unknown hold ref: {ref!r}")
+            if hold.state == "released":
+                return
+            if hold.state == "settled":
+                raise HoldError(f"hold {ref!r} already settled; cannot release")
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE holds SET state = 'released' WHERE ref = ?", (ref,)
+                )
+
+    def settle_hold(self, ref: str, dst: str, transfer_key: str) -> Transfer:
+        """Turn an open hold into a real transfer from the held account to
+        ``dst`` (used by defunding: client -> omnibus contra). The reserved
+        funds back the transfer, so this cannot overdraw. Idempotent: settling
+        an already-settled hold returns the original transfer."""
+        with self._lock:
+            self._check_not_frozen()
+            hold = self._hold_by_ref(ref)
+            if hold is None:
+                raise HoldError(f"unknown hold ref: {ref!r}")
+            if hold.state == "settled":
+                row = self._conn.execute(
+                    "SELECT * FROM transfers WHERE id = ?",
+                    (hold.settled_transfer_id,),
+                ).fetchone()
+                return self._row_to_transfer(row)
+            if hold.state == "released":
+                raise HoldError(f"hold {ref!r} already released; cannot settle")
+            self._account_kind(dst)  # validate dst exists
+            # The hold reserved exactly these funds, so the raw balance covers
+            # the transfer; we insert it directly and mark the hold settled in
+            # one transaction.
+            now = _now()
+            with self._conn:
+                cur = self._conn.execute(
+                    "INSERT INTO transfers (idempotency_key, amount, src, dst, "
+                    "created_at) VALUES (?, ?, ?, ?, ?)",
+                    (transfer_key, hold.amount, hold.account_id, dst, now),
+                )
+                transfer_id = cur.lastrowid
+                self._conn.executemany(
+                    "INSERT INTO entries (transfer_id, account_id, amount, "
+                    "created_at) VALUES (?, ?, ?, ?)",
+                    [
+                        (transfer_id, hold.account_id, -hold.amount, now),
+                        (transfer_id, dst, +hold.amount, now),
+                    ],
+                )
+                self._conn.execute(
+                    "UPDATE holds SET state = 'settled', settled_transfer_id = ? "
+                    "WHERE ref = ?",
+                    (transfer_id, ref),
+                )
+            return Transfer(
+                id=transfer_id,
+                idempotency_key=transfer_key,
+                amount=hold.amount,
+                src=hold.account_id,
+                dst=dst,
+                created_at=now,
+            )
+
+    def _hold_by_ref(self, ref: str) -> Optional[Hold]:
+        row = self._conn.execute(
+            "SELECT * FROM holds WHERE ref = ?", (ref,)
+        ).fetchone()
+        if row is None:
+            return None
+        return Hold(
+            id=row["id"],
+            ref=row["ref"],
+            account_id=row["account_id"],
+            amount=row["amount"],
+            state=row["state"],
+            settled_transfer_id=row["settled_transfer_id"],
+            created_at=row["created_at"],
+        )
+
+    def hold(self, ref: str) -> Optional[Hold]:
+        """Look up a hold by ref (for inspection / recovery)."""
+        with self._lock:
+            return self._hold_by_ref(ref)
 
     # ----------------------------------------------------------------- #
     # Reconciliation & freeze

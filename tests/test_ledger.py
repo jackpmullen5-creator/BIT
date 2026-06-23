@@ -10,6 +10,7 @@ import pytest
 
 from bit.ledger import (
     AccountError,
+    HoldError,
     InsufficientFunds,
     Ledger,
     LedgerFrozen,
@@ -197,3 +198,65 @@ def test_frozen_ledger_blocks_until_explicitly_cleared(ledger):
     # Now writes flow again.
     ledger.open_account("carol")
     assert "carol" in ledger.balances()
+
+
+# --------------------------------------------------------------------------- #
+# Holds (reservations that protect against double-spend across the boundary)
+# --------------------------------------------------------------------------- #
+def test_hold_reduces_available_not_balance(ledger):
+    fund(ledger, "alice", 1000, "f1")
+    ledger.place_hold("alice", 400, "h1")
+    assert ledger.balance("alice") == 1000      # money has not moved
+    assert ledger.available("alice") == 600      # but 400 is reserved
+
+
+def test_held_funds_cannot_be_internally_spent(ledger):
+    fund(ledger, "alice", 1000, "f1")
+    ledger.place_hold("alice", 1000, "h1")
+    # Every dollar is reserved for an in-flight defund; an internal transfer
+    # of even a cent must be refused.
+    with pytest.raises(InsufficientFunds):
+        ledger.transfer("alice", "bob", 1, "t1")
+
+
+def test_release_hold_restores_available(ledger):
+    fund(ledger, "alice", 1000, "f1")
+    ledger.place_hold("alice", 400, "h1")
+    ledger.release_hold("h1")
+    assert ledger.available("alice") == 1000
+    ledger.transfer("alice", "bob", 1000, "t1")  # now spendable again
+
+
+def test_settle_hold_creates_debit_and_is_idempotent(ledger):
+    fund(ledger, "alice", 1000, "f1")
+    ledger.place_hold("alice", 400, "h1")
+    t1 = ledger.settle_hold("h1", OMNIBUS_ID, "s1")
+    assert ledger.balance("alice") == 600
+    assert ledger.client_total() == 600
+    # Re-settling returns the same transfer; it does not move money twice.
+    t2 = ledger.settle_hold("h1", OMNIBUS_ID, "s1")
+    assert t1.id == t2.id
+    assert ledger.balance("alice") == 600
+
+
+def test_place_hold_is_idempotent(ledger):
+    fund(ledger, "alice", 1000, "f1")
+    h1 = ledger.place_hold("alice", 400, "h1")
+    h2 = ledger.place_hold("alice", 400, "h1")
+    assert h1.id == h2.id
+    assert ledger.available("alice") == 600  # reserved once, not twice
+
+
+def test_cannot_hold_more_than_available(ledger):
+    fund(ledger, "alice", 1000, "f1")
+    ledger.place_hold("alice", 700, "h1")
+    with pytest.raises(InsufficientFunds):
+        ledger.place_hold("alice", 400, "h2")  # only 300 left
+
+
+def test_settled_hold_cannot_be_released(ledger):
+    fund(ledger, "alice", 1000, "f1")
+    ledger.place_hold("alice", 400, "h1")
+    ledger.settle_hold("h1", OMNIBUS_ID, "s1")
+    with pytest.raises(HoldError):
+        ledger.release_hold("h1")
