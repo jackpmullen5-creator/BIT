@@ -1,0 +1,10 @@
+[project]
+name = "bit"
+version = "0.1.0"
+description = "Burling Instant Transfer — Phase 1 prototype ledger + boundary"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
